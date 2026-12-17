@@ -1,0 +1,99 @@
+// ==========================================================================
+// KisanG — Complete Service Worker (Static Shell + Safe GET API Cache)
+// ==========================================================================
+
+const SHELL_CACHE = "kisang-shell-v2";
+const API_CACHE = "kisang-api-v2";
+
+const STATIC_ASSETS = [
+  "./",
+  "./index.html",
+  "./admin.html",
+  "./styles.css",
+  "./config.js",
+  "./i18n.js",
+  "./app.js",
+  "./admin.js",
+  "./manifest.json",
+  "./icon-192.png",
+  "./icon-512.png"
+];
+
+// Install: pre-cache core shell files
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(STATIC_ASSETS))
+  );
+  self.skipWaiting();
+});
+
+// Activate: remove outdated shell and API caches
+self.addEventListener("activate", (event) => {
+  const validCaches = [SHELL_CACHE, API_CACHE];
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          .filter((key) => !validCaches.includes(key))
+          .map((key) => caches.delete(key))
+      )
+    )
+  );
+  self.clients.claim();
+});
+
+// Helper: network-first with cache fallback for static shell assets so updates apply immediately
+async function handleStaticRequest(request) {
+  const cache = await caches.open(SHELL_CACHE);
+  try {
+    const response = await fetch(request);
+    if (response && response.status === 200 && response.type === "basic") {
+      cache.put(request, response.clone());
+    }
+    return response;
+  } catch (err) {
+    const cached = await cache.match(request);
+    if (cached) return cached;
+    throw err;
+  }
+}
+
+// Helper: network-first with cache fallback for safe read-only GET APIs
+async function handleApiGetRequest(request) {
+  const cache = await caches.open(API_CACHE);
+  try {
+    const networkResponse = await fetch(request);
+    if (networkResponse && networkResponse.status === 200) {
+      cache.put(request, networkResponse.clone());
+    }
+    return networkResponse;
+  } catch (err) {
+    const cachedResponse = await cache.match(request);
+    if (cachedResponse) return cachedResponse;
+    throw err;
+  }
+}
+
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  if (request.method !== "GET") return;
+
+  const url = new URL(request.url);
+
+  // Skip Supabase Auth/Realtime endpoints and non-http(s) schemes
+  if (!url.protocol.startsWith("http")) return;
+  if (url.pathname.includes("/auth/v1/") || url.pathname.includes("/realtime/")) {
+    return;
+  }
+
+  // Same-origin static files -> cache-first
+  if (url.origin === self.location.origin) {
+    event.respondWith(handleStaticRequest(request));
+    return;
+  }
+
+  // External read-only GET APIs (e.g., Open-Meteo or public REST) -> network-first, fallback to cache
+  if (!request.headers.get("Authorization")) {
+    event.respondWith(handleApiGetRequest(request));
+  }
+});

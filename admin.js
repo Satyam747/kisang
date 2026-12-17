@@ -1,0 +1,2507 @@
+// ==========================================================================
+// KisanG Admin Portal — Complete Logic for Steps 3.1 – 3.7
+// Matches every ID, form, and tab panel in admin.html.
+// ==========================================================================
+
+let cropsCache = [];
+let mandiCache = [];
+let schemesCache = [];
+let schemeLinksCache = [];
+let videosCache = [];
+let newsCache = [];
+let productsCache = [];
+let profilesCache = [];
+let mandiPreviewRecords = [];
+let currentAdminUser = null;
+let appSettingsAvailable = true;
+
+const DEFAULT_CHATBOT_CFG = {
+  enabled: true,
+  voice_enabled: true,
+  provider: "built_in",
+  model: "gemini-2.5-flash",
+  endpoint: "",
+  api_key: "",
+  client_direct: false,
+  bot_name_hi: "किसान सहायक",
+  bot_name_en: "Kisan AI Assistant",
+  welcome_hi: "नमस्ते! मैं किसान सहायक हूँ। अपनी फसल, सिंचाई, खाद, मंडी भाव या सरकारी योजनाओं के बारे में पूछें।",
+  welcome_en: "Namaste! I'm Kisan AI Assistant. Ask about crop care, irrigation, spraying, mandi rates, or government schemes.",
+  system_prompt:
+    "You are KisanG AI, a helpful Indian agronomy assistant. Give concise, practical guidance in the farmer's language using their local weather, mandi rates, and crops. Remind farmers to confirm chemical dosages with local Krishi Vigyan Kendra (KVK).",
+  temperature: 0.4,
+  history_turns: 6
+};
+
+const DEFAULT_WEATHER_CFG = {
+  provider: "open_meteo",
+  api_key: "",
+  default_label: "Indore, MP",
+  default_lat: 22.7196,
+  default_lng: 75.8577,
+  spray_wind_kmh: 18
+};
+
+const DEFAULT_MANDI_API_CFG = {
+  provider: "datagovin",
+  resource: "9ef84268-d588-465a-a308-a864a43d0070",
+  api_key: "",
+  limit: 20,
+  state: "",
+  commodity: "",
+  live_in_app: true
+};
+
+const DEFAULT_NEWS_API_CFG = {
+  url: "",
+  default_state: ""
+};
+
+const DEFAULT_APP_CONTROLS = {
+  support_phone: "",
+  support_whatsapp: "",
+  show_videos: true,
+  show_products: true,
+  show_eligibility: true,
+  show_whatsapp_share: true,
+  maintenance_mode: false,
+  maintenance_msg_hi: "",
+  maintenance_msg_en: ""
+};
+
+// --------------------------------------------------------------------------
+// Shared UI Helpers
+// --------------------------------------------------------------------------
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function escapeAttr(str) {
+  return escapeHtml(str).replaceAll("'", "&#39;");
+}
+
+function isSafeHttpUrl(raw) {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function parseCommaList(raw) {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function setBannerMsg(el, text, isError = false) {
+  if (!el) return;
+  el.textContent = text;
+  el.className = `badge ${isError ? "badge-down" : "badge-up"}`;
+  el.style.width = "100%";
+  el.style.justifyContent = "flex-start";
+  el.style.borderRadius = "8px";
+  el.style.padding = "8px 12px";
+}
+
+function clearBannerMsg(el) {
+  if (!el) return;
+  el.textContent = "";
+  el.classList.add("hidden");
+}
+
+function todayIsoDate() {
+  const now = new Date();
+  const tzOffsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - tzOffsetMs).toISOString().slice(0, 10);
+}
+
+function extractYouTubeId(input) {
+  const raw = (input || "").trim();
+  if (!raw) return "";
+
+  // Direct 11-character YouTube ID
+  if (/^[a-zA-Z0-9_-]{11}$/.test(raw)) {
+    return raw;
+  }
+
+  try {
+    const url = new URL(raw);
+    if (url.hostname.includes("youtu.be")) {
+      const id = url.pathname.replace("/", "").trim();
+      return /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : "";
+    }
+    if (url.searchParams.get("v")) {
+      const v = url.searchParams.get("v").trim();
+      return /^[a-zA-Z0-9_-]{11}$/.test(v) ? v : "";
+    }
+    const parts = url.pathname.split("/").filter(Boolean);
+    const embedIdx = parts.findIndex((p) => p === "embed" || p === "shorts" || p === "live");
+    if (embedIdx !== -1 && parts[embedIdx + 1] && /^[a-zA-Z0-9_-]{11}$/.test(parts[embedIdx + 1])) {
+      return parts[embedIdx + 1];
+    }
+  } catch {
+    return "";
+  }
+  return "";
+}
+
+async function refreshAdminSummaryBadge() {
+  const badge = document.getElementById("admin-stats-badge");
+  if (!badge || !db) return;
+
+  const [cropsRes, mandiRes, schemesRes, productsRes] = await Promise.all([
+    db.from("crops").select("id", { count: "exact", head: true }),
+    db.from("mandi_prices").select("id", { count: "exact", head: true }),
+    db.from("schemes").select("id", { count: "exact", head: true }),
+    db.from("products").select("id", { count: "exact", head: true })
+  ]);
+
+  const cCount = cropsRes.count ?? cropsCache.length;
+  const mCount = mandiRes.count ?? mandiCache.length;
+  const sCount = schemesRes.count ?? schemesCache.length;
+  const pCount = productsRes.count ?? productsCache.length;
+
+  badge.textContent = `${cCount} Crops · ${mCount} Mandi · ${sCount} Schemes · ${pCount} Products`;
+  badge.classList.remove("hidden");
+}
+
+// --------------------------------------------------------------------------
+// Step 3.1: Admin Login Guard & Tab Switching
+// --------------------------------------------------------------------------
+
+const loginView = document.getElementById("admin-login-view");
+const dashboardView = document.getElementById("admin-dashboard-view");
+const loginForm = document.getElementById("admin-login-form");
+const loginError = document.getElementById("admin-login-error");
+const loginSubmit = document.getElementById("admin-login-submit");
+const emailBadge = document.getElementById("admin-email-badge");
+const statsBadge = document.getElementById("admin-stats-badge");
+const logoutBtn = document.getElementById("admin-logout-btn");
+
+function setAuthenticatedUI(user) {
+  currentAdminUser = user || null;
+  if (user) {
+    loginView.classList.add("hidden");
+    dashboardView.classList.remove("hidden");
+    emailBadge.textContent = user.email || "Admin";
+    emailBadge.classList.remove("hidden");
+    logoutBtn.classList.remove("hidden");
+    loadAllAdminData();
+  } else {
+    dashboardView.classList.add("hidden");
+    loginView.classList.remove("hidden");
+    emailBadge.classList.add("hidden");
+    statsBadge.classList.add("hidden");
+    logoutBtn.classList.add("hidden");
+  }
+}
+
+async function verifyAdminAccess(user) {
+  if (!user || !db) return false;
+  const { data, error } = await db
+    .from("profiles")
+    .select("is_admin")
+    .eq("id", user.id)
+    .single();
+
+  return !error && data && data.is_admin === true;
+}
+
+function switchAdminTab(tabName) {
+  document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-admin-tab") === tabName);
+  });
+
+  document.querySelectorAll("[data-admin-panel]").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.getAttribute("data-admin-panel") !== tabName);
+  });
+
+  if (tabName === "links") {
+    populateLinksSchemeSelect();
+    const selectedId = document.getElementById("links-scheme-select")?.value;
+    if (selectedId) loadSchemeLinks(selectedId);
+  }
+}
+
+async function checkExistingSession() {
+  if (!db) {
+    setAuthenticatedUI(null);
+    setBannerMsg(
+      loginError,
+      "Supabase SDK failed to load. Check internet connectivity and refresh the page.",
+      true
+    );
+    return;
+  }
+
+  const { data: { session } } = await db.auth.getSession();
+  if (!session || !session.user) {
+    setAuthenticatedUI(null);
+    return;
+  }
+
+  const isAdmin = await verifyAdminAccess(session.user);
+  if (isAdmin) {
+    setAuthenticatedUI(session.user);
+  } else {
+    await db.auth.signOut();
+    setAuthenticatedUI(null);
+    setBannerMsg(loginError, "Access denied: this account does not have admin privileges.", true);
+  }
+}
+
+function initAdminAuthAndTabs() {
+  document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchAdminTab(btn.getAttribute("data-admin-tab"));
+    });
+  });
+
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    clearBannerMsg(loginError);
+    if (!db) {
+      setBannerMsg(loginError, "Supabase client is unavailable.", true);
+      return;
+    }
+    loginSubmit.disabled = true;
+    loginSubmit.textContent = "Signing in...";
+
+    const email = document.getElementById("admin-email").value.trim();
+    const password = document.getElementById("admin-password").value;
+
+    const { data, error } = await db.auth.signInWithPassword({ email, password });
+
+    if (error || !data.user) {
+      setBannerMsg(loginError, error ? error.message : "Invalid login credentials.", true);
+      loginSubmit.disabled = false;
+      loginSubmit.textContent = "Sign In";
+      return;
+    }
+
+    const isAdmin = await verifyAdminAccess(data.user);
+    if (!isAdmin) {
+      await db.auth.signOut();
+      setBannerMsg(loginError, "Access denied: is_admin is not enabled on this profile.", true);
+      loginSubmit.disabled = false;
+      loginSubmit.textContent = "Sign In";
+      return;
+    }
+
+    loginSubmit.disabled = false;
+    loginSubmit.textContent = "Sign In";
+    setAuthenticatedUI(data.user);
+  });
+
+  logoutBtn.addEventListener("click", async () => {
+    if (db) await db.auth.signOut();
+    setAuthenticatedUI(null);
+    loginForm.reset();
+    clearBannerMsg(loginError);
+  });
+
+  if (db?.auth?.onAuthStateChange) {
+    db.auth.onAuthStateChange((event) => {
+      if (event === "SIGNED_OUT") {
+        setAuthenticatedUI(null);
+      }
+    });
+  }
+}
+
+// --------------------------------------------------------------------------
+// Step 3.2: Crops Manager
+// --------------------------------------------------------------------------
+
+function updateCropPreview(url) {
+  const img = document.getElementById("crop-image-preview");
+  const label = document.getElementById("crop-preview-label");
+  if (!img || !label) return;
+
+  const trimmed = (url || "").trim();
+  if (!trimmed) {
+    img.classList.add("hidden");
+    img.removeAttribute("src");
+    label.textContent = "No image preview";
+    return;
+  }
+
+  img.src = trimmed;
+  img.classList.remove("hidden");
+  label.textContent = "Live preview";
+  img.onerror = () => {
+    img.classList.add("hidden");
+    label.textContent = "Could not load image URL";
+  };
+}
+
+function resetCropForm() {
+  document.getElementById("crop-id").value = "";
+  document.getElementById("crop-name-hi").value = "";
+  document.getElementById("crop-name-en").value = "";
+  document.getElementById("crop-category").value = "grain";
+  document.getElementById("crop-image-url").value = "";
+  document.getElementById("crop-is-active").checked = true;
+  document.getElementById("crop-save-btn").textContent = "Save Crop";
+  document.getElementById("crop-cancel-btn").classList.add("hidden");
+  updateCropPreview("");
+  clearBannerMsg(document.getElementById("crop-form-msg"));
+}
+
+function editCrop(id) {
+  const crop = cropsCache.find((c) => c.id === id);
+  if (!crop) return;
+
+  switchAdminTab("crops");
+  document.getElementById("crop-id").value = crop.id;
+  document.getElementById("crop-name-hi").value = crop.name_hi || "";
+  document.getElementById("crop-name-en").value = crop.name_en || "";
+  document.getElementById("crop-category").value = crop.category || "grain";
+  document.getElementById("crop-image-url").value = crop.image_url || "";
+  document.getElementById("crop-is-active").checked = crop.is_active !== false;
+  document.getElementById("crop-save-btn").textContent = "Update Crop";
+  document.getElementById("crop-cancel-btn").classList.remove("hidden");
+  updateCropPreview(crop.image_url || "");
+  clearBannerMsg(document.getElementById("crop-form-msg"));
+}
+
+async function deleteCrop(id) {
+  const crop = cropsCache.find((c) => c.id === id);
+  const nameEn = crop?.name_en || "this crop";
+  if (!confirm(`Delete crop "${nameEn}"?`)) return;
+  const msgEl = document.getElementById("crop-form-msg");
+
+  const { error } = await db.from("crops").delete().eq("id", id);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+
+  if (document.getElementById("crop-id").value === id) resetCropForm();
+  setBannerMsg(msgEl, `Deleted "${nameEn}".`);
+  await loadCrops();
+}
+
+function populateMandiCropSelect() {
+  const select = document.getElementById("mandi-crop-select");
+  if (!select) return;
+
+  const currentVal = select.value;
+  select.innerHTML =
+    `<option value="">-- Select Crop --</option>` +
+    cropsCache
+      .map(
+        (c) =>
+          `<option value="${escapeAttr(c.id)}">${escapeHtml(c.name_hi)} / ${escapeHtml(c.name_en)}</option>`
+      )
+      .join("");
+
+  if (currentVal) select.value = currentVal;
+}
+
+async function loadCrops() {
+  const listEl = document.getElementById("crops-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="muted">Loading crops...</p>`;
+
+  const { data, error } = await db
+    .from("crops")
+    .select("*")
+    .order("name_en", { ascending: true });
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading crops: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  cropsCache = data || [];
+  populateMandiCropSelect();
+  refreshAdminSummaryBadge();
+
+  if (cropsCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No crops added yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = cropsCache
+    .map((crop) => {
+      const thumb = crop.image_url
+        ? `<img src="${escapeAttr(crop.image_url)}" alt="${escapeAttr(crop.name_en)}" style="width:44px;height:44px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" onerror="this.style.display='none'" />`
+        : `<div style="width:44px;height:44px;border-radius:8px;border:1px solid var(--border);background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:1.2rem;">🌾</div>`;
+
+      return `
+        <div class="card-compact row-between" style="flex-wrap:wrap;">
+          <div class="row">
+            ${thumb}
+            <div>
+              <strong>${escapeHtml(crop.name_hi)} / ${escapeHtml(crop.name_en)}</strong>
+              <div class="muted" style="font-size:0.85rem;">${escapeHtml(crop.category)} · ${crop.is_active ? "Active" : "Hidden"}</div>
+            </div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editCrop('${escapeAttr(crop.id)}')">Edit</button>
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteCrop('${escapeAttr(crop.id)}')">Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function initCropsManager() {
+  const form = document.getElementById("crop-form");
+  const urlInput = document.getElementById("crop-image-url");
+  const cancelBtn = document.getElementById("crop-cancel-btn");
+  const refreshBtn = document.getElementById("crop-refresh-btn");
+  if (!form) return;
+
+  urlInput.addEventListener("input", () => updateCropPreview(urlInput.value));
+  cancelBtn.addEventListener("click", resetCropForm);
+  refreshBtn.addEventListener("click", loadCrops);
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msgEl = document.getElementById("crop-form-msg");
+    clearBannerMsg(msgEl);
+
+    const id = document.getElementById("crop-id").value;
+    const payload = {
+      name_hi: document.getElementById("crop-name-hi").value.trim(),
+      name_en: document.getElementById("crop-name-en").value.trim(),
+      category: document.getElementById("crop-category").value,
+      image_url: document.getElementById("crop-image-url").value.trim() || null,
+      is_active: document.getElementById("crop-is-active").checked
+    };
+
+    const saveBtn = document.getElementById("crop-save-btn");
+    saveBtn.disabled = true;
+
+    const { error } = id
+      ? await db.from("crops").update(payload).eq("id", id)
+      : await db.from("crops").insert(payload);
+
+    saveBtn.disabled = false;
+
+    if (error) {
+      setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+      return;
+    }
+
+    resetCropForm();
+    setBannerMsg(msgEl, id ? "Crop updated!" : "Crop saved!");
+    await loadCrops();
+  });
+}
+
+// --------------------------------------------------------------------------
+// Step 3.3: Mandi Prices Manager
+// --------------------------------------------------------------------------
+
+async function computeAutoPriceDiff(cropId, mandiName, priceDate, modalPrice, editingId) {
+  let query = db
+    .from("mandi_prices")
+    .select("id, crop_id, modal_price, price_date")
+    .eq("mandi_name", mandiName)
+    .lt("price_date", priceDate)
+    .order("price_date", { ascending: false })
+    .limit(10);
+
+  if (cropId) {
+    query = query.eq("crop_id", cropId);
+  }
+
+  const { data } = await query;
+  if (!data || data.length === 0) return 0;
+
+  const prior = data.find((r) => r.id !== editingId);
+  if (!prior || prior.modal_price == null) return 0;
+  return Number((Number(modalPrice) - Number(prior.modal_price)).toFixed(2));
+}
+
+function resetMandiForm() {
+  document.getElementById("mandi-row-id").value = "";
+  document.getElementById("mandi-crop-select").value = "";
+  document.getElementById("mandi-name").value = "";
+  document.getElementById("mandi-district").value = "";
+  document.getElementById("mandi-state").value = "";
+  document.getElementById("mandi-variety").value = "";
+  document.getElementById("mandi-date").value = todayIsoDate();
+  document.getElementById("mandi-min").value = "";
+  document.getElementById("mandi-max").value = "";
+  document.getElementById("mandi-modal").value = "";
+  document.getElementById("mandi-diff").value = "";
+  document.getElementById("mandi-save-btn").textContent = "Save Mandi Rate";
+  document.getElementById("mandi-cancel-btn").classList.add("hidden");
+  clearBannerMsg(document.getElementById("mandi-form-msg"));
+}
+
+function editMandiRow(id) {
+  const row = mandiCache.find((m) => m.id === id);
+  if (!row) return;
+
+  switchAdminTab("mandi");
+  document.getElementById("mandi-row-id").value = row.id;
+  document.getElementById("mandi-crop-select").value = row.crop_id || "";
+  document.getElementById("mandi-name").value = row.mandi_name || "";
+  document.getElementById("mandi-district").value = row.district || "";
+  document.getElementById("mandi-state").value = row.state || "";
+  document.getElementById("mandi-variety").value = row.variety || "";
+  document.getElementById("mandi-date").value = row.price_date || todayIsoDate();
+  document.getElementById("mandi-min").value = row.min_price ?? "";
+  document.getElementById("mandi-max").value = row.max_price ?? "";
+  document.getElementById("mandi-modal").value = row.modal_price ?? "";
+  document.getElementById("mandi-diff").value = row.price_diff ?? "";
+  document.getElementById("mandi-save-btn").textContent = "Update Mandi Rate";
+  document.getElementById("mandi-cancel-btn").classList.remove("hidden");
+  clearBannerMsg(document.getElementById("mandi-form-msg"));
+}
+
+async function deleteMandiRow(id) {
+  if (!confirm("Delete this mandi price entry?")) return;
+  const msgEl = document.getElementById("mandi-form-msg");
+
+  const { error } = await db.from("mandi_prices").delete().eq("id", id);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+
+  if (document.getElementById("mandi-row-id").value === id) resetMandiForm();
+  setBannerMsg(msgEl, "Mandi entry deleted.");
+  await loadMandiPrices();
+}
+
+async function loadMandiPrices() {
+  const listEl = document.getElementById("mandi-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="muted">Loading mandi rates...</p>`;
+
+  const { data, error } = await db
+    .from("mandi_prices")
+    .select("*, crops(name_hi, name_en, image_url)")
+    .order("price_date", { ascending: false })
+    .order("updated_at", { ascending: false })
+    .limit(40);
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading mandi rates: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  mandiCache = data || [];
+  refreshAdminSummaryBadge();
+
+  if (mandiCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No mandi rates recorded yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = mandiCache
+    .map((row) => {
+      const cropLabel = row.crops
+        ? `${escapeHtml(row.crops.name_hi)} / ${escapeHtml(row.crops.name_en)}`
+        : "Crop";
+      const diff = Number(row.price_diff || 0);
+      const diffBadge =
+        diff > 0
+          ? `<span class="badge badge-up num">▲ ₹${diff}</span>`
+          : diff < 0
+          ? `<span class="badge badge-down num">▼ ₹${Math.abs(diff)}</span>`
+          : `<span class="badge badge-info num">₹0</span>`;
+
+      return `
+        <div class="card-compact row-between" style="flex-wrap:wrap;">
+          <div>
+            <div class="row" style="flex-wrap:wrap;">
+              <strong>${cropLabel}</strong>
+              ${row.variety ? `<span class="badge badge-info">${escapeHtml(row.variety)}</span>` : ""}
+              <span class="badge badge-accent num">Modal ₹${Number(row.modal_price)}</span>
+              ${diffBadge}
+            </div>
+            <div class="muted" style="font-size:0.85rem; margin-top:4px;">
+              ${escapeHtml(row.mandi_name)} (${escapeHtml(row.district)}, ${escapeHtml(row.state)}) · Min ₹${Number(row.min_price)} – Max ₹${Number(row.max_price)} · ${escapeHtml(row.price_date)}
+            </div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editMandiRow('${escapeAttr(row.id)}')">Edit</button>
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteMandiRow('${escapeAttr(row.id)}')">Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function initMandiManager() {
+  const form = document.getElementById("mandi-form");
+  const cancelBtn = document.getElementById("mandi-cancel-btn");
+  const refreshBtn = document.getElementById("mandi-refresh-btn");
+  const dateInput = document.getElementById("mandi-date");
+  if (!form) return;
+
+  if (dateInput && !dateInput.value) {
+    dateInput.value = todayIsoDate();
+  }
+
+  cancelBtn.addEventListener("click", resetMandiForm);
+  refreshBtn.addEventListener("click", loadMandiPrices);
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msgEl = document.getElementById("mandi-form-msg");
+    clearBannerMsg(msgEl);
+
+    const id = document.getElementById("mandi-row-id").value;
+    const cropId = document.getElementById("mandi-crop-select").value || null;
+    const mandiName = document.getElementById("mandi-name").value.trim();
+    const district = document.getElementById("mandi-district").value.trim();
+    const state = document.getElementById("mandi-state").value.trim();
+    const variety = document.getElementById("mandi-variety").value.trim() || null;
+    const priceDate = document.getElementById("mandi-date").value || todayIsoDate();
+    const minPrice = Number(document.getElementById("mandi-min").value);
+    const maxPrice = Number(document.getElementById("mandi-max").value);
+    const modalPrice = Number(document.getElementById("mandi-modal").value);
+    const rawDiff = document.getElementById("mandi-diff").value.trim();
+
+    const priceDiff =
+      rawDiff !== ""
+        ? Number(rawDiff)
+        : await computeAutoPriceDiff(cropId, mandiName, priceDate, modalPrice, id);
+
+    const payload = {
+      crop_id: cropId,
+      mandi_name: mandiName,
+      district,
+      state,
+      variety,
+      price_date: priceDate,
+      min_price: minPrice,
+      max_price: maxPrice,
+      modal_price: modalPrice,
+      price_diff: Number.isNaN(priceDiff) ? 0 : priceDiff
+    };
+
+    const saveBtn = document.getElementById("mandi-save-btn");
+    saveBtn.disabled = true;
+
+    const { error } = id
+      ? await db.from("mandi_prices").update(payload).eq("id", id)
+      : await db.from("mandi_prices").insert(payload);
+
+    saveBtn.disabled = false;
+
+    if (error) {
+      setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+      return;
+    }
+
+    resetMandiForm();
+    setBannerMsg(msgEl, id ? "Mandi rate updated!" : "Mandi rate saved!");
+    await loadMandiPrices();
+  });
+}
+
+// --------------------------------------------------------------------------
+// Step 3.4: Schemes Manager
+// --------------------------------------------------------------------------
+
+function populateLinksSchemeSelect() {
+  const select = document.getElementById("links-scheme-select");
+  if (!select) return;
+
+  const currentVal = select.value;
+  select.innerHTML =
+    `<option value="">-- Choose a Scheme --</option>` +
+    schemesCache
+      .map(
+        (s) =>
+          `<option value="${escapeAttr(s.id)}">[${escapeHtml(s.level.toUpperCase())}] ${escapeHtml(s.title_hi)} / ${escapeHtml(s.title_en)}</option>`
+      )
+      .join("");
+
+  if (currentVal && schemesCache.some((s) => s.id === currentVal)) {
+    select.value = currentVal;
+  } else if (schemesCache.length > 0 && !currentVal) {
+    select.value = schemesCache[0].id;
+  }
+}
+
+function resetSchemeForm() {
+  document.getElementById("scheme-id").value = "";
+  document.getElementById("scheme-title-hi").value = "";
+  document.getElementById("scheme-title-en").value = "";
+  document.getElementById("scheme-summary-hi").value = "";
+  document.getElementById("scheme-summary-en").value = "";
+  document.getElementById("scheme-level").value = "central";
+  document.getElementById("scheme-status").value = "active";
+  document.getElementById("scheme-states").value = "";
+  document.getElementById("scheme-category").value = "subsidy";
+  document.getElementById("scheme-docs-hi").value = "";
+  document.getElementById("scheme-docs-en").value = "";
+  document.getElementById("scheme-save-btn").textContent = "Save Scheme";
+  document.getElementById("scheme-cancel-btn").classList.add("hidden");
+  clearBannerMsg(document.getElementById("scheme-form-msg"));
+}
+
+function editScheme(id) {
+  const scheme = schemesCache.find((s) => s.id === id);
+  if (!scheme) return;
+
+  switchAdminTab("schemes");
+  document.getElementById("scheme-id").value = scheme.id;
+  document.getElementById("scheme-title-hi").value = scheme.title_hi || "";
+  document.getElementById("scheme-title-en").value = scheme.title_en || "";
+  document.getElementById("scheme-summary-hi").value = scheme.summary_hi || "";
+  document.getElementById("scheme-summary-en").value = scheme.summary_en || "";
+  document.getElementById("scheme-level").value = scheme.level || "central";
+  document.getElementById("scheme-status").value = scheme.status || "active";
+  document.getElementById("scheme-states").value = (scheme.states || []).join(", ");
+  document.getElementById("scheme-category").value = scheme.category || "subsidy";
+  document.getElementById("scheme-docs-hi").value = (scheme.documents_hi || []).join(", ");
+  document.getElementById("scheme-docs-en").value = (scheme.documents_en || []).join(", ");
+  document.getElementById("scheme-save-btn").textContent = "Update Scheme";
+  document.getElementById("scheme-cancel-btn").classList.remove("hidden");
+  clearBannerMsg(document.getElementById("scheme-form-msg"));
+}
+
+function openLinksForScheme(id) {
+  switchAdminTab("links");
+  const select = document.getElementById("links-scheme-select");
+  if (select) {
+    select.value = id;
+    loadSchemeLinks(id);
+  }
+}
+
+async function deleteScheme(id) {
+  const scheme = schemesCache.find((s) => s.id === id);
+  const titleEn = scheme?.title_en || "this scheme";
+  if (!confirm(`Delete scheme "${titleEn}" and all its portal links?`)) return;
+  const msgEl = document.getElementById("scheme-form-msg");
+
+  const { error } = await db.from("schemes").delete().eq("id", id);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+
+  if (document.getElementById("scheme-id").value === id) resetSchemeForm();
+  setBannerMsg(msgEl, `Deleted "${titleEn}".`);
+  await loadSchemes();
+}
+
+async function loadSchemes() {
+  const listEl = document.getElementById("schemes-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="muted">Loading schemes...</p>`;
+
+  const { data, error } = await db
+    .from("schemes")
+    .select("*")
+    .order("sort_order", { ascending: true })
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading schemes: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  schemesCache = data || [];
+  populateLinksSchemeSelect();
+  refreshAdminSummaryBadge();
+
+  if (schemesCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No schemes created yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = schemesCache
+    .map((s) => {
+      const statesText = (s.states && s.states.length > 0) ? s.states.join(", ") : "All States";
+      return `
+        <div class="card-compact row-between" style="flex-wrap:wrap;">
+          <div>
+            <div class="row" style="flex-wrap:wrap;">
+              <strong>${escapeHtml(s.title_hi)} / ${escapeHtml(s.title_en)}</strong>
+              <span class="badge badge-info">${escapeHtml(s.level)}</span>
+              <span class="badge ${s.status === "active" ? "badge-up" : "badge-accent"}">${escapeHtml(s.status)}</span>
+            </div>
+            <div class="muted" style="font-size:0.85rem; margin-top:4px;">States: ${escapeHtml(statesText)}</div>
+          </div>
+          <div class="row" style="flex-wrap:wrap;">
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="openLinksForScheme('${escapeAttr(s.id)}')">Portal Links</button>
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editScheme('${escapeAttr(s.id)}')">Edit</button>
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteScheme('${escapeAttr(s.id)}')">Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function initSchemesManager() {
+  const form = document.getElementById("scheme-form");
+  const cancelBtn = document.getElementById("scheme-cancel-btn");
+  const refreshBtn = document.getElementById("scheme-refresh-btn");
+  if (!form) return;
+
+  cancelBtn.addEventListener("click", resetSchemeForm);
+  refreshBtn.addEventListener("click", loadSchemes);
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msgEl = document.getElementById("scheme-form-msg");
+    clearBannerMsg(msgEl);
+
+    const id = document.getElementById("scheme-id").value;
+    const payload = {
+      title_hi: document.getElementById("scheme-title-hi").value.trim(),
+      title_en: document.getElementById("scheme-title-en").value.trim(),
+      summary_hi: document.getElementById("scheme-summary-hi").value.trim() || null,
+      summary_en: document.getElementById("scheme-summary-en").value.trim() || null,
+      level: document.getElementById("scheme-level").value,
+      status: document.getElementById("scheme-status").value,
+      states: parseCommaList(document.getElementById("scheme-states").value),
+      category: document.getElementById("scheme-category").value.trim() || "subsidy",
+      documents_hi: parseCommaList(document.getElementById("scheme-docs-hi").value),
+      documents_en: parseCommaList(document.getElementById("scheme-docs-en").value)
+    };
+
+    const saveBtn = document.getElementById("scheme-save-btn");
+    saveBtn.disabled = true;
+
+    const { error } = id
+      ? await db.from("schemes").update(payload).eq("id", id)
+      : await db.from("schemes").insert(payload);
+
+    saveBtn.disabled = false;
+
+    if (error) {
+      setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+      return;
+    }
+
+    resetSchemeForm();
+    setBannerMsg(msgEl, id ? "Scheme updated!" : "Scheme saved!");
+    await loadSchemes();
+  });
+}
+
+// --------------------------------------------------------------------------
+// Step 3.5: Smart Portal Link Builder (with Edit + URL Validation)
+// --------------------------------------------------------------------------
+
+function resetSchemeLinkForm() {
+  const linkIdEl = document.getElementById("link-id");
+  if (linkIdEl) linkIdEl.value = "";
+  document.getElementById("link-label-hi").value = "";
+  document.getElementById("link-label-en").value = "";
+  document.getElementById("link-url").value = "";
+  document.getElementById("link-style").value = "primary";
+  document.getElementById("link-add-btn").textContent = "+ Add Portal Button";
+  document.getElementById("link-cancel-btn")?.classList.add("hidden");
+  clearBannerMsg(document.getElementById("link-form-msg"));
+}
+
+function editSchemeLink(linkId) {
+  const link = schemeLinksCache.find((l) => l.id === linkId);
+  if (!link) return;
+  document.getElementById("link-id").value = link.id;
+  document.getElementById("link-label-hi").value = link.label_hi || "";
+  document.getElementById("link-label-en").value = link.label_en || "";
+  document.getElementById("link-url").value = link.url || "";
+  document.getElementById("link-style").value = link.btn_style || "primary";
+  document.getElementById("link-add-btn").textContent = "Update Portal Button";
+  document.getElementById("link-cancel-btn")?.classList.remove("hidden");
+  clearBannerMsg(document.getElementById("link-form-msg"));
+}
+
+async function deleteSchemeLink(linkId, schemeId) {
+  if (!confirm("Remove this portal button?")) return;
+  const msgEl = document.getElementById("link-form-msg");
+
+  const { error } = await db.from("scheme_links").delete().eq("id", linkId);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+
+  if (document.getElementById("link-id")?.value === linkId) resetSchemeLinkForm();
+  setBannerMsg(msgEl, "Portal button removed.");
+  await loadSchemeLinks(schemeId);
+}
+
+async function loadSchemeLinks(schemeId) {
+  const listEl = document.getElementById("scheme-links-list");
+  if (!listEl) return;
+
+  if (!schemeId) {
+    schemeLinksCache = [];
+    listEl.innerHTML = `<p class="muted">Select a scheme above to view or add portal buttons.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = `<p class="muted">Loading portal buttons...</p>`;
+
+  const { data, error } = await db
+    .from("scheme_links")
+    .select("*")
+    .eq("scheme_id", schemeId)
+    .order("sort_order", { ascending: true })
+    .order("created_at", { ascending: true });
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading links: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  schemeLinksCache = data || [];
+  if (schemeLinksCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No portal buttons attached to this scheme yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = schemeLinksCache
+    .map(
+      (link, idx) => `
+      <div class="card-compact row-between" style="flex-wrap:wrap;">
+        <div>
+          <div class="row" style="flex-wrap:wrap;">
+            <span class="badge badge-info">Button ${idx + 1}</span>
+            <strong>${escapeHtml(link.label_hi)} / ${escapeHtml(link.label_en)}</strong>
+            <span class="badge badge-accent">${escapeHtml(link.btn_style)}</span>
+          </div>
+          <div class="muted" style="font-size:0.85rem; margin-top:4px; word-break:break-all;">${escapeHtml(link.url)}</div>
+        </div>
+        <div class="row">
+          <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editSchemeLink('${escapeAttr(link.id)}')">Edit</button>
+          <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteSchemeLink('${escapeAttr(link.id)}', '${escapeAttr(schemeId)}')">Remove</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function initPortalLinksManager() {
+  const select = document.getElementById("links-scheme-select");
+  const form = document.getElementById("scheme-link-form");
+  const cancelBtn = document.getElementById("link-cancel-btn");
+  if (!select || !form) return;
+
+  if (cancelBtn) cancelBtn.addEventListener("click", resetSchemeLinkForm);
+
+  select.addEventListener("change", () => {
+    resetSchemeLinkForm();
+    loadSchemeLinks(select.value);
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msgEl = document.getElementById("link-form-msg");
+    clearBannerMsg(msgEl);
+
+    const schemeId = select.value;
+    if (!schemeId) {
+      setBannerMsg(msgEl, "Please select a scheme first.", true);
+      return;
+    }
+
+    const rawUrl = document.getElementById("link-url").value.trim();
+    if (!isSafeHttpUrl(rawUrl)) {
+      setBannerMsg(msgEl, "Please enter a valid http:// or https:// URL.", true);
+      return;
+    }
+
+    const linkId = document.getElementById("link-id")?.value || "";
+    const payload = {
+      scheme_id: schemeId,
+      label_hi: document.getElementById("link-label-hi").value.trim(),
+      label_en: document.getElementById("link-label-en").value.trim(),
+      url: rawUrl,
+      btn_style: document.getElementById("link-style").value
+    };
+
+    const addBtn = document.getElementById("link-add-btn");
+    addBtn.disabled = true;
+
+    const { error } = linkId
+      ? await db.from("scheme_links").update(payload).eq("id", linkId)
+      : await db.from("scheme_links").insert(payload);
+
+    addBtn.disabled = false;
+
+    if (error) {
+      setBannerMsg(msgEl, `Failed to save link: ${error.message}`, true);
+      return;
+    }
+
+    resetSchemeLinkForm();
+    setBannerMsg(msgEl, linkId ? "Portal button updated!" : "Portal button added!");
+    await loadSchemeLinks(schemeId);
+  });
+}
+
+// --------------------------------------------------------------------------
+// Step 3.6: Videos & News Manager (with Edit + Source URL)
+// --------------------------------------------------------------------------
+
+function updateVideoPreview() {
+  const inputVal = document.getElementById("video-url-or-id")?.value || "";
+  const idLabel = document.getElementById("video-id-preview");
+  const thumbImg = document.getElementById("video-thumb-preview");
+  if (!idLabel || !thumbImg) return;
+
+  const ytId = extractYouTubeId(inputVal);
+  if (!ytId) {
+    idLabel.textContent = inputVal.trim() ? "Extracted ID: Invalid YouTube URL/ID" : "Extracted ID: —";
+    thumbImg.classList.add("hidden");
+    thumbImg.removeAttribute("src");
+    return;
+  }
+
+  idLabel.textContent = `Extracted ID: ${ytId}`;
+  thumbImg.src = `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`;
+  thumbImg.classList.remove("hidden");
+}
+
+function resetVideoForm() {
+  document.getElementById("video-form")?.reset();
+  const idEl = document.getElementById("video-id");
+  if (idEl) idEl.value = "";
+  const catEl = document.getElementById("video-category");
+  if (catEl) catEl.value = "general";
+  document.getElementById("video-published").checked = true;
+  document.getElementById("video-save-btn").textContent = "Save Video";
+  document.getElementById("video-cancel-btn")?.classList.add("hidden");
+  updateVideoPreview();
+  clearBannerMsg(document.getElementById("video-form-msg"));
+}
+
+function editVideo(id) {
+  const v = videosCache.find((item) => item.id === id);
+  if (!v) return;
+  switchAdminTab("media");
+  document.getElementById("video-id").value = v.id;
+  document.getElementById("video-url-or-id").value = v.youtube_video_id || "";
+  document.getElementById("video-category").value = v.category || "general";
+  document.getElementById("video-title-hi").value = v.title_hi || "";
+  document.getElementById("video-title-en").value = v.title_en || "";
+  document.getElementById("video-published").checked = v.is_published !== false;
+  document.getElementById("video-save-btn").textContent = "Update Video";
+  document.getElementById("video-cancel-btn")?.classList.remove("hidden");
+  updateVideoPreview();
+  clearBannerMsg(document.getElementById("video-form-msg"));
+}
+
+async function deleteVideo(id) {
+  if (!confirm("Delete this video?")) return;
+  const msgEl = document.getElementById("video-form-msg");
+  const { error } = await db.from("videos").delete().eq("id", id);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+  if (document.getElementById("video-id")?.value === id) resetVideoForm();
+  setBannerMsg(msgEl, "Video deleted.");
+  await loadVideos();
+}
+
+async function loadVideos() {
+  const listEl = document.getElementById("videos-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="muted">Loading videos...</p>`;
+
+  const { data, error } = await db
+    .from("videos")
+    .select("*")
+    .order("sort_order", { ascending: true })
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading videos: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  videosCache = data || [];
+  if (videosCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No videos added yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = videosCache
+    .map(
+      (v) => `
+      <div class="card-compact row-between" style="flex-wrap:wrap;">
+        <div class="row">
+          <img src="https://img.youtube.com/vi/${escapeAttr(v.youtube_video_id)}/hqdefault.jpg" alt="${escapeAttr(v.title_en)}" style="width:84px;height:48px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />
+          <div>
+            <strong>${escapeHtml(v.title_hi)} / ${escapeHtml(v.title_en)}</strong>
+            <div class="muted" style="font-size:0.85rem;">ID: ${escapeHtml(v.youtube_video_id)} · ${escapeHtml(v.category || "general")} · ${v.is_published ? "Published" : "Draft"}</div>
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editVideo('${escapeAttr(v.id)}')">Edit</button>
+          <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteVideo('${escapeAttr(v.id)}')">Delete</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function resetNewsForm() {
+  document.getElementById("news-form")?.reset();
+  const idEl = document.getElementById("news-id");
+  if (idEl) idEl.value = "";
+  document.getElementById("news-published").checked = true;
+  document.getElementById("news-save-btn").textContent = "Publish News";
+  document.getElementById("news-cancel-btn")?.classList.add("hidden");
+  clearBannerMsg(document.getElementById("news-form-msg"));
+}
+
+function editNews(id) {
+  const n = newsCache.find((item) => item.id === id);
+  if (!n) return;
+  switchAdminTab("media");
+  document.getElementById("news-id").value = n.id;
+  document.getElementById("news-title-hi").value = n.title_hi || "";
+  document.getElementById("news-title-en").value = n.title_en || "";
+  document.getElementById("news-summary-hi").value = n.summary_hi || "";
+  document.getElementById("news-summary-en").value = n.summary_en || "";
+  document.getElementById("news-image-url").value = n.image_url || "";
+  document.getElementById("news-source-url").value = n.source_url || "";
+  document.getElementById("news-state").value = n.state || "";
+  document.getElementById("news-is-alert").checked = n.is_alert === true;
+  document.getElementById("news-published").checked = n.is_published !== false;
+  document.getElementById("news-save-btn").textContent = "Update News";
+  document.getElementById("news-cancel-btn")?.classList.remove("hidden");
+  clearBannerMsg(document.getElementById("news-form-msg"));
+}
+
+async function deleteNews(id) {
+  if (!confirm("Delete this news item?")) return;
+  const msgEl = document.getElementById("news-form-msg");
+  const { error } = await db.from("news").delete().eq("id", id);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+  if (document.getElementById("news-id")?.value === id) resetNewsForm();
+  setBannerMsg(msgEl, "News item deleted.");
+  await loadNews();
+}
+
+async function loadNews() {
+  const listEl = document.getElementById("news-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="muted">Loading news...</p>`;
+
+  const { data, error } = await db
+    .from("news")
+    .select("*")
+    .order("published_at", { ascending: false })
+    .limit(30);
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading news: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  newsCache = data || [];
+  if (newsCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No news or alerts published yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = newsCache
+    .map(
+      (n) => `
+      <div class="card-compact row-between" style="flex-wrap:wrap;">
+        <div>
+          <div class="row" style="flex-wrap:wrap;">
+            <strong>${escapeHtml(n.title_hi)} / ${escapeHtml(n.title_en)}</strong>
+            ${n.is_alert ? `<span class="badge badge-down">Pinned Alert</span>` : ""}
+            ${!n.is_published ? `<span class="badge badge-accent">Draft</span>` : ""}
+            <span class="badge badge-info">${escapeHtml(n.state || "All India")}</span>
+          </div>
+          <div class="muted" style="font-size:0.85rem; margin-top:4px;">${escapeHtml(n.summary_hi || n.summary_en || "")}</div>
+        </div>
+        <div class="row">
+          <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editNews('${escapeAttr(n.id)}')">Edit</button>
+          <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteNews('${escapeAttr(n.id)}')">Delete</button>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function initVideosAndNewsManager() {
+  const videoInput = document.getElementById("video-url-or-id");
+  const videoForm = document.getElementById("video-form");
+  const videoCancelBtn = document.getElementById("video-cancel-btn");
+  const newsForm = document.getElementById("news-form");
+  const newsCancelBtn = document.getElementById("news-cancel-btn");
+
+  if (videoInput) videoInput.addEventListener("input", updateVideoPreview);
+  if (videoCancelBtn) videoCancelBtn.addEventListener("click", resetVideoForm);
+  if (newsCancelBtn) newsCancelBtn.addEventListener("click", resetNewsForm);
+
+  if (videoForm) {
+    videoForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("video-form-msg");
+      clearBannerMsg(msgEl);
+
+      const ytId = extractYouTubeId(videoInput.value);
+      if (!ytId) {
+        setBannerMsg(msgEl, "Please enter a valid YouTube link or 11-character video ID.", true);
+        return;
+      }
+
+      const id = document.getElementById("video-id")?.value || "";
+      const payload = {
+        youtube_video_id: ytId,
+        category: document.getElementById("video-category")?.value.trim() || "general",
+        title_hi: document.getElementById("video-title-hi").value.trim(),
+        title_en: document.getElementById("video-title-en").value.trim(),
+        is_published: document.getElementById("video-published").checked
+      };
+
+      const saveBtn = document.getElementById("video-save-btn");
+      saveBtn.disabled = true;
+
+      const { error } = id
+        ? await db.from("videos").update(payload).eq("id", id)
+        : await db.from("videos").insert(payload);
+
+      saveBtn.disabled = false;
+
+      if (error) {
+        setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+        return;
+      }
+
+      resetVideoForm();
+      setBannerMsg(msgEl, id ? "Video updated!" : "Video saved!");
+      await loadVideos();
+    });
+  }
+
+  if (newsForm) {
+    newsForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("news-form-msg");
+      clearBannerMsg(msgEl);
+
+      const imageUrl = document.getElementById("news-image-url").value.trim();
+      const sourceUrl = document.getElementById("news-source-url")?.value.trim() || "";
+      if (imageUrl && !isSafeHttpUrl(imageUrl)) {
+        setBannerMsg(msgEl, "Image URL must start with http:// or https://", true);
+        return;
+      }
+      if (sourceUrl && !isSafeHttpUrl(sourceUrl)) {
+        setBannerMsg(msgEl, "Source URL must start with http:// or https://", true);
+        return;
+      }
+
+      const id = document.getElementById("news-id")?.value || "";
+      const payload = {
+        title_hi: document.getElementById("news-title-hi").value.trim(),
+        title_en: document.getElementById("news-title-en").value.trim(),
+        summary_hi: document.getElementById("news-summary-hi").value.trim() || null,
+        summary_en: document.getElementById("news-summary-en").value.trim() || null,
+        image_url: imageUrl || null,
+        source_url: sourceUrl || null,
+        state: document.getElementById("news-state").value.trim() || null,
+        is_alert: document.getElementById("news-is-alert").checked,
+        is_published: document.getElementById("news-published").checked
+      };
+
+      const saveBtn = document.getElementById("news-save-btn");
+      saveBtn.disabled = true;
+
+      const { error } = id
+        ? await db.from("news").update(payload).eq("id", id)
+        : await db.from("news").insert(payload);
+
+      saveBtn.disabled = false;
+
+      if (error) {
+        setBannerMsg(msgEl, `Publish failed: ${error.message}`, true);
+        return;
+      }
+
+      resetNewsForm();
+      setBannerMsg(msgEl, id ? "News updated!" : "News published!");
+      await loadNews();
+    });
+  }
+}
+
+// --------------------------------------------------------------------------
+// Step 3.7: Coming Soon Products & Interest Summary (with Edit)
+// --------------------------------------------------------------------------
+
+function resetProductForm() {
+  document.getElementById("product-form")?.reset();
+  const idEl = document.getElementById("product-id");
+  if (idEl) idEl.value = "";
+  document.getElementById("product-launch").value = "जल्द आ रहा है / Coming Soon";
+  const statusEl = document.getElementById("product-status");
+  if (statusEl) statusEl.value = "coming_soon";
+  document.getElementById("product-save-btn").textContent = "Save Product";
+  document.getElementById("product-cancel-btn")?.classList.add("hidden");
+  clearBannerMsg(document.getElementById("product-form-msg"));
+}
+
+function editProduct(id) {
+  const p = productsCache.find((item) => item.id === id);
+  if (!p) return;
+  switchAdminTab("products");
+  document.getElementById("product-id").value = p.id;
+  document.getElementById("product-name-hi").value = p.name_hi || "";
+  document.getElementById("product-name-en").value = p.name_en || "";
+  document.getElementById("product-desc-hi").value = p.description_hi || "";
+  document.getElementById("product-desc-en").value = p.description_en || "";
+  document.getElementById("product-image-url").value = p.image_url || "";
+  document.getElementById("product-launch").value = p.expected_launch || "जल्द आ रहा है / Coming Soon";
+  document.getElementById("product-status").value = p.status || "coming_soon";
+  document.getElementById("product-save-btn").textContent = "Update Product";
+  document.getElementById("product-cancel-btn")?.classList.remove("hidden");
+  clearBannerMsg(document.getElementById("product-form-msg"));
+}
+
+async function deleteProduct(id) {
+  if (!confirm("Delete this product?")) return;
+  const msgEl = document.getElementById("product-form-msg");
+  const { error } = await db.from("products").delete().eq("id", id);
+  if (error) {
+    setBannerMsg(msgEl, `Delete failed: ${error.message}`, true);
+    return;
+  }
+  if (document.getElementById("product-id")?.value === id) resetProductForm();
+  setBannerMsg(msgEl, "Product deleted.");
+  await loadProducts();
+}
+
+async function loadProducts() {
+  const listEl = document.getElementById("products-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="muted">Loading products...</p>`;
+
+  const [{ data: products, error }, { data: interests }] = await Promise.all([
+    db.from("products").select("*").order("sort_order", { ascending: true }).order("created_at", { ascending: false }),
+    db.from("product_interest").select("product_id")
+  ]);
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading products: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  productsCache = products || [];
+  refreshAdminSummaryBadge();
+
+  if (productsCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No products added yet.</p>`;
+    return;
+  }
+
+  const countsByProduct = {};
+  (interests || []).forEach((row) => {
+    countsByProduct[row.product_id] = (countsByProduct[row.product_id] || 0) + 1;
+  });
+
+  listEl.innerHTML = productsCache
+    .map((p) => {
+      const notifyCount = countsByProduct[p.id] || 0;
+      const thumb = p.image_url
+        ? `<img src="${escapeAttr(p.image_url)}" alt="${escapeAttr(p.name_en)}" style="width:48px;height:48px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" onerror="this.style.display='none'" />`
+        : `<div style="width:48px;height:48px;border-radius:8px;border:1px solid var(--border);background:var(--bg);display:flex;align-items:center;justify-content:center;font-size:1.2rem;">📦</div>`;
+
+      return `
+        <div class="card-compact row-between" style="flex-wrap:wrap;">
+          <div class="row">
+            ${thumb}
+            <div>
+              <div class="row" style="flex-wrap:wrap;">
+                <strong>${escapeHtml(p.name_hi)} / ${escapeHtml(p.name_en)}</strong>
+                <span class="badge ${p.status === "available" ? "badge-up" : "badge-accent"}">${escapeHtml(p.expected_launch || p.status)}</span>
+                <span class="badge badge-info num">${notifyCount} Notify Me</span>
+              </div>
+              <div class="muted" style="font-size:0.85rem; margin-top:4px;">${escapeHtml(p.description_hi || p.description_en || "")}</div>
+            </div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem;" onclick="editProduct('${escapeAttr(p.id)}')">Edit</button>
+            <button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.9rem; color:var(--danger); border-color:#FECACA;" onclick="deleteProduct('${escapeAttr(p.id)}')">Delete</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function initProductsManager() {
+  const form = document.getElementById("product-form");
+  const cancelBtn = document.getElementById("product-cancel-btn");
+  if (!form) return;
+
+  if (cancelBtn) cancelBtn.addEventListener("click", resetProductForm);
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msgEl = document.getElementById("product-form-msg");
+    clearBannerMsg(msgEl);
+
+    const id = document.getElementById("product-id")?.value || "";
+    const payload = {
+      name_hi: document.getElementById("product-name-hi").value.trim(),
+      name_en: document.getElementById("product-name-en").value.trim(),
+      description_hi: document.getElementById("product-desc-hi").value.trim() || null,
+      description_en: document.getElementById("product-desc-en").value.trim() || null,
+      image_url: document.getElementById("product-image-url").value.trim() || null,
+      expected_launch: document.getElementById("product-launch").value.trim() || "Coming Soon",
+      status: document.getElementById("product-status")?.value || "coming_soon"
+    };
+
+    const saveBtn = document.getElementById("product-save-btn");
+    saveBtn.disabled = true;
+
+    const { error } = id
+      ? await db.from("products").update(payload).eq("id", id)
+      : await db.from("products").insert(payload);
+
+    saveBtn.disabled = false;
+
+    if (error) {
+      setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+      return;
+    }
+
+    resetProductForm();
+    setBannerMsg(msgEl, id ? "Product updated!" : "Product saved!");
+    await loadProducts();
+  });
+}
+
+// --------------------------------------------------------------------------
+// Step 3.8: App Settings Persistence Helpers (Chatbot, APIs & Controls)
+// --------------------------------------------------------------------------
+
+function showSchemaWarningIfNeeded(error, isRlsError = false) {
+  const warnEl = document.getElementById("settings-schema-warning");
+  if (!warnEl) return;
+
+  const msg = (error?.message || "").toLowerCase();
+  const isMissingTable =
+    error?.code === "PGRST205" ||
+    error?.code === "42P01" ||
+    (msg.includes("app_settings") && (msg.includes("not found") || msg.includes("does not exist")));
+
+  if (isMissingTable) {
+    appSettingsAvailable = false;
+    warnEl.textContent =
+      "Database notice: The `app_settings` table is not in Supabase yet. Run the updated supabase.sql in your Supabase SQL Editor so Chatbot & API settings persist.";
+    warnEl.classList.remove("hidden");
+  } else if (isRlsError) {
+    warnEl.textContent =
+      "Database RLS notice: Your account is admin, but `app_settings` is missing its admin INSERT/UPDATE RLS policies in Supabase. Re-run the `app_settings` section at the bottom of supabase.sql in your Supabase SQL Editor.";
+    warnEl.classList.remove("hidden");
+  }
+}
+
+async function upsertAppSetting(key, value, isPublic) {
+  const { error } = await db
+    .from("app_settings")
+    .upsert({ key, value, is_public: isPublic }, { onConflict: "key" });
+
+  if (error) {
+    const msg = (error.message || "").toLowerCase();
+    const isRls = error.code === "42501" || msg.includes("row-level security");
+    if (isRls) {
+      const { data: { session } } = await db.auth.getSession();
+      const stillAdmin = session?.user ? await verifyAdminAccess(session.user) : false;
+      if (!stillAdmin) {
+        setAuthenticatedUI(null);
+        setBannerMsg(
+          loginError,
+          "Admin session expired or lacks is_admin=true in profiles. Please sign in again.",
+          true
+        );
+        return { error: new Error("Admin session expired. Please sign in again.") };
+      }
+      showSchemaWarningIfNeeded(error, true);
+      return {
+        error: new Error(
+          "RLS policy missing on app_settings. Run the updated supabase.sql in Supabase SQL Editor."
+        )
+      };
+    }
+    showSchemaWarningIfNeeded(error);
+    return { error };
+  }
+  appSettingsAvailable = true;
+  document.getElementById("settings-schema-warning")?.classList.add("hidden");
+  return { error: null };
+}
+
+async function loadAllAppSettings() {
+  if (!db) return;
+  const { data, error } = await db.from("app_settings").select("key, value, is_public");
+  if (error) {
+    showSchemaWarningIfNeeded(error);
+    populateChatbotForm(DEFAULT_CHATBOT_CFG);
+    populateWeatherForm(DEFAULT_WEATHER_CFG);
+    populateMandiApiForm(DEFAULT_MANDI_API_CFG);
+    populateNewsApiForm(DEFAULT_NEWS_API_CFG);
+    populateAppControlsForm(DEFAULT_APP_CONTROLS);
+    return;
+  }
+
+  appSettingsAvailable = true;
+  document.getElementById("settings-schema-warning")?.classList.add("hidden");
+
+  const map = {};
+  (data || []).forEach((row) => {
+    map[row.key] = row.value || {};
+  });
+
+  const chatbotCfg = {
+    ...DEFAULT_CHATBOT_CFG,
+    ...(map.chatbot_public || {}),
+    ...(map.chatbot_secret || {})
+  };
+  const weatherCfg = {
+    ...DEFAULT_WEATHER_CFG,
+    ...(map.weather_public || {}),
+    ...(map.weather_secret || {})
+  };
+  const mandiApiCfg = {
+    ...DEFAULT_MANDI_API_CFG,
+    ...(map.mandi_api_config || {})
+  };
+  const newsApiCfg = {
+    ...DEFAULT_NEWS_API_CFG,
+    ...(map.news_api_config || {})
+  };
+  const appControls = {
+    ...DEFAULT_APP_CONTROLS,
+    ...(map.app_controls || {})
+  };
+
+  populateChatbotForm(chatbotCfg);
+  populateWeatherForm(weatherCfg);
+  populateMandiApiForm(mandiApiCfg);
+  populateNewsApiForm(newsApiCfg);
+  populateAppControlsForm(appControls);
+}
+
+// --------------------------------------------------------------------------
+// Tab 7: AI Chatbot & Voice Assistant Manager + Live Test Runner
+// --------------------------------------------------------------------------
+
+function populateChatbotForm(cfg) {
+  document.getElementById("ai-enabled").checked = cfg.enabled !== false;
+  document.getElementById("ai-voice-enabled").checked = cfg.voice_enabled !== false;
+  document.getElementById("ai-provider").value = cfg.provider || "built_in";
+  document.getElementById("ai-model").value = cfg.model || "";
+  document.getElementById("ai-endpoint").value = cfg.endpoint || "";
+  document.getElementById("ai-api-key").value = cfg.api_key || "";
+  document.getElementById("ai-client-direct").checked = cfg.client_direct === true;
+  document.getElementById("ai-bot-name-hi").value = cfg.bot_name_hi || DEFAULT_CHATBOT_CFG.bot_name_hi;
+  document.getElementById("ai-bot-name-en").value = cfg.bot_name_en || DEFAULT_CHATBOT_CFG.bot_name_en;
+  document.getElementById("ai-welcome-hi").value = cfg.welcome_hi || DEFAULT_CHATBOT_CFG.welcome_hi;
+  document.getElementById("ai-welcome-en").value = cfg.welcome_en || DEFAULT_CHATBOT_CFG.welcome_en;
+  document.getElementById("ai-system-prompt").value = cfg.system_prompt || DEFAULT_CHATBOT_CFG.system_prompt;
+  document.getElementById("ai-temperature").value = cfg.temperature ?? 0.4;
+  document.getElementById("ai-history-turns").value = cfg.history_turns ?? 6;
+}
+
+function readChatbotFormValues() {
+  return {
+    enabled: document.getElementById("ai-enabled").checked,
+    voice_enabled: document.getElementById("ai-voice-enabled").checked,
+    provider: document.getElementById("ai-provider").value,
+    model: document.getElementById("ai-model").value.trim(),
+    endpoint: document.getElementById("ai-endpoint").value.trim(),
+    api_key: document.getElementById("ai-api-key").value.trim(),
+    client_direct: document.getElementById("ai-client-direct").checked,
+    bot_name_hi: document.getElementById("ai-bot-name-hi").value.trim() || DEFAULT_CHATBOT_CFG.bot_name_hi,
+    bot_name_en: document.getElementById("ai-bot-name-en").value.trim() || DEFAULT_CHATBOT_CFG.bot_name_en,
+    welcome_hi: document.getElementById("ai-welcome-hi").value.trim() || DEFAULT_CHATBOT_CFG.welcome_hi,
+    welcome_en: document.getElementById("ai-welcome-en").value.trim() || DEFAULT_CHATBOT_CFG.welcome_en,
+    system_prompt: document.getElementById("ai-system-prompt").value.trim() || DEFAULT_CHATBOT_CFG.system_prompt,
+    temperature: Number(document.getElementById("ai-temperature").value || 0.4),
+    history_turns: Number(document.getElementById("ai-history-turns").value || 6)
+  };
+}
+
+async function runAdminAiTest(question, lang, locationLabel) {
+  const cfg = readChatbotFormValues();
+  const systemText = `${cfg.system_prompt}\nUser language: ${lang === "hi" ? "Hindi (Devanagari)" : "English"}. Location: ${locationLabel}.`;
+
+  if (cfg.provider === "built_in") {
+    const sampleMandi = mandiCache
+      .slice(0, 3)
+      .map((m) => `${m.crops?.name_en || "Crop"} @ ${m.mandi_name}: ₹${m.modal_price}/qtl`)
+      .join("; ");
+    return (
+      `[Built-in Smart Context Engine]\n` +
+      `Location: ${locationLabel} | Language: ${lang}\n` +
+      `Active Schemes loaded: ${schemesCache.length} | Mandi entries loaded: ${mandiCache.length}` +
+      (sampleMandi ? `\nLatest rates: ${sampleMandi}` : "") +
+      `\nQuestion received: "${question}"`
+    );
+  }
+
+  if (cfg.provider === "supabase_edge") {
+    const fnName = cfg.model || "kisan-ai";
+    const { data, error } = await db.functions.invoke(fnName, {
+      body: { question, lang, location: locationLabel, crops: ["Wheat", "Soybean"] }
+    });
+    if (error) throw new Error(`Edge Function "${fnName}" error: ${error.message}`);
+    return data?.reply || JSON.stringify(data);
+  }
+
+  if (cfg.provider === "gemini") {
+    if (!cfg.api_key) throw new Error("Please enter a Gemini API Key first.");
+    const modelName = cfg.model || "gemini-2.5-flash";
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(cfg.api_key)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemText }] },
+        contents: [{ role: "user", parts: [{ text: question }] }],
+        generationConfig: { temperature: cfg.temperature }
+      })
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || `HTTP ${res.status}`);
+    const text = json?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("\n").trim();
+    if (!text) throw new Error("Gemini returned an empty response.");
+    return text;
+  }
+
+  if (cfg.provider === "openai_compatible") {
+    if (!cfg.api_key) throw new Error("Please enter an API Key first.");
+    const endpoint = cfg.endpoint || "https://api.openai.com/v1/chat/completions";
+    if (!isSafeHttpUrl(endpoint)) throw new Error("Invalid API endpoint URL.");
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.api_key}`
+      },
+      body: JSON.stringify({
+        model: cfg.model || "gpt-4o-mini",
+        temperature: cfg.temperature,
+        messages: [
+          { role: "system", content: systemText },
+          { role: "user", content: question }
+        ]
+      })
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || `HTTP ${res.status}`);
+    const text = json?.choices?.[0]?.message?.content?.trim();
+    if (!text) throw new Error("API returned an empty completion.");
+    return text;
+  }
+
+  if (cfg.provider === "custom_webhook") {
+    if (!isSafeHttpUrl(cfg.endpoint)) throw new Error("Please enter a valid webhook URL.");
+    const headers = { "Content-Type": "application/json" };
+    if (cfg.api_key) headers.Authorization = `Bearer ${cfg.api_key}`;
+    const res = await fetch(cfg.endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        question,
+        lang,
+        location: locationLabel,
+        system_prompt: cfg.system_prompt
+      })
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error || `HTTP ${res.status}`);
+    return json?.reply || json?.answer || json?.message || JSON.stringify(json);
+  }
+
+  throw new Error("Unsupported AI provider.");
+}
+
+function initChatbotManager() {
+  const form = document.getElementById("chatbot-config-form");
+  const keyToggle = document.getElementById("ai-key-toggle");
+  const keyInput = document.getElementById("ai-api-key");
+  const testForm = document.getElementById("ai-test-form");
+
+  if (keyToggle && keyInput) {
+    keyToggle.addEventListener("click", () => {
+      const isHidden = keyInput.type === "password";
+      keyInput.type = isHidden ? "text" : "password";
+      keyToggle.textContent = isHidden ? "Hide" : "Show";
+    });
+  }
+
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("chatbot-form-msg");
+      clearBannerMsg(msgEl);
+
+      const cfg = readChatbotFormValues();
+      if (cfg.endpoint && !isSafeHttpUrl(cfg.endpoint)) {
+        setBannerMsg(msgEl, "API Endpoint must be a valid http:// or https:// URL.", true);
+        return;
+      }
+
+      const saveBtn = document.getElementById("chatbot-save-btn");
+      saveBtn.disabled = true;
+
+      // Public slice only exposes provider/key if admin explicitly allowed browser-direct calls or uses built-in/edge
+      const allowDirect = cfg.client_direct && ["gemini", "openai_compatible", "custom_webhook"].includes(cfg.provider);
+      const publicPayload = {
+        enabled: cfg.enabled,
+        voice_enabled: cfg.voice_enabled,
+        provider: allowDirect || cfg.provider === "supabase_edge" ? cfg.provider : "built_in",
+        model: cfg.model,
+        endpoint: allowDirect ? cfg.endpoint : "",
+        api_key: allowDirect ? cfg.api_key : "",
+        client_direct: allowDirect,
+        bot_name_hi: cfg.bot_name_hi,
+        bot_name_en: cfg.bot_name_en,
+        welcome_hi: cfg.welcome_hi,
+        welcome_en: cfg.welcome_en,
+        system_prompt: allowDirect ? cfg.system_prompt : "",
+        temperature: cfg.temperature,
+        history_turns: cfg.history_turns
+      };
+
+      const secretPayload = {
+        provider: cfg.provider,
+        endpoint: cfg.endpoint,
+        api_key: cfg.api_key,
+        system_prompt: cfg.system_prompt,
+        client_direct: cfg.client_direct
+      };
+
+      const [pubRes, secRes] = await Promise.all([
+        upsertAppSetting("chatbot_public", publicPayload, true),
+        upsertAppSetting("chatbot_secret", secretPayload, false)
+      ]);
+
+      saveBtn.disabled = false;
+
+      if (pubRes.error || secRes.error) {
+        setBannerMsg(
+          msgEl,
+          `Save failed: ${(pubRes.error || secRes.error).message}`,
+          true
+        );
+        return;
+      }
+
+      setBannerMsg(
+        msgEl,
+        allowDirect
+          ? "AI Chatbot settings saved (browser-direct API active for farmers)."
+          : "AI Chatbot settings saved (secrets kept admin-only; farmer app uses Edge Function or Built-in engine)."
+      );
+    });
+  }
+
+  if (testForm) {
+    testForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const outEl = document.getElementById("ai-test-output");
+      const btn = document.getElementById("ai-test-btn");
+      const q = document.getElementById("ai-test-input").value.trim();
+      const lang = document.getElementById("ai-test-lang").value;
+      const loc = document.getElementById("ai-test-location").value.trim() || "Indore, MP";
+      if (!q || !outEl) return;
+
+      btn.disabled = true;
+      btn.textContent = "Testing...";
+      outEl.classList.remove("hidden");
+      outEl.textContent = "Sending request...";
+
+      try {
+        const reply = await runAdminAiTest(q, lang, loc);
+        outEl.style.borderColor = "var(--success)";
+        outEl.textContent = reply;
+      } catch (err) {
+        outEl.style.borderColor = "var(--danger)";
+        outEl.textContent = `Test failed: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Run AI Test";
+      }
+    });
+  }
+}
+
+// --------------------------------------------------------------------------
+// Tab 8: External APIs (Weather, Mandi Sync, News Feed), Controls & Diagnostics
+// --------------------------------------------------------------------------
+
+function populateWeatherForm(cfg) {
+  document.getElementById("weather-provider").value = cfg.provider || "open_meteo";
+  document.getElementById("weather-api-key").value = cfg.api_key || "";
+  document.getElementById("weather-default-label").value = cfg.default_label || "Indore, MP";
+  document.getElementById("weather-spray-wind").value = cfg.spray_wind_kmh ?? 18;
+  document.getElementById("weather-default-lat").value = cfg.default_lat ?? 22.7196;
+  document.getElementById("weather-default-lng").value = cfg.default_lng ?? 75.8577;
+}
+
+function readWeatherForm() {
+  return {
+    provider: document.getElementById("weather-provider").value,
+    api_key: document.getElementById("weather-api-key").value.trim(),
+    default_label: document.getElementById("weather-default-label").value.trim() || "Indore, MP",
+    spray_wind_kmh: Number(document.getElementById("weather-spray-wind").value || 18),
+    default_lat: Number(document.getElementById("weather-default-lat").value || 22.7196),
+    default_lng: Number(document.getElementById("weather-default-lng").value || 75.8577)
+  };
+}
+
+async function testWeatherProvider(cfg) {
+  const lat = cfg.default_lat;
+  const lng = cfg.default_lng;
+
+  if (cfg.provider === "openweathermap") {
+    if (!cfg.api_key) throw new Error("OpenWeatherMap API key is required.");
+    const res = await fetch(
+      `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lng}&appid=${encodeURIComponent(cfg.api_key)}&units=metric`
+    );
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.message || `HTTP ${res.status}`);
+    const windKmh = Math.round((Number(json.wind?.speed || 0)) * 3.6);
+    return `OpenWeatherMap OK — ${json.name || cfg.default_label}: ${Math.round(json.main?.temp ?? 0)}°C, Wind ${windKmh} km/h`;
+  }
+
+  if (cfg.provider === "weatherapi") {
+    if (!cfg.api_key) throw new Error("WeatherAPI key is required.");
+    const res = await fetch(
+      `https://api.weatherapi.com/v1/forecast.json?key=${encodeURIComponent(cfg.api_key)}&q=${lat},${lng}&days=1`
+    );
+    const json = await res.json();
+    if (!res.ok) throw new Error(json?.error?.message || `HTTP ${res.status}`);
+    return `WeatherAPI OK — ${json.location?.name || cfg.default_label}: ${json.current?.temp_c}°C, Wind ${json.current?.wind_kph} km/h`;
+  }
+
+  const res = await fetch(
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lng}&current=temperature_2m,wind_speed_10m&forecast_days=1&timezone=auto`
+  );
+  const json = await res.json();
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return `Open-Meteo OK — ${cfg.default_label}: ${json.current?.temperature_2m}°C, Wind ${json.current?.wind_speed_10m} km/h`;
+}
+
+function populateMandiApiForm(cfg) {
+  document.getElementById("mandi-api-provider").value = cfg.provider || "datagovin";
+  document.getElementById("mandi-api-resource").value = cfg.resource || DEFAULT_MANDI_API_CFG.resource;
+  document.getElementById("mandi-api-key").value = cfg.api_key || "";
+  document.getElementById("mandi-api-limit").value = cfg.limit ?? 20;
+  document.getElementById("mandi-api-state").value = cfg.state || "";
+  document.getElementById("mandi-api-state").value = cfg.state || "";
+  document.getElementById("mandi-api-commodity").value = cfg.commodity || "";
+  const liveCheckbox = document.getElementById("mandi-api-live-app");
+  if (liveCheckbox) liveCheckbox.checked = cfg.live_in_app !== false;
+}
+
+function readMandiApiForm() {
+  return {
+    provider: document.getElementById("mandi-api-provider").value,
+    resource: document.getElementById("mandi-api-resource").value.trim(),
+    api_key: document.getElementById("mandi-api-key").value.trim(),
+    limit: Math.min(100, Math.max(1, Number(document.getElementById("mandi-api-limit").value || 20))),
+    state: document.getElementById("mandi-api-state").value.trim(),
+    commodity: document.getElementById("mandi-api-commodity").value.trim(),
+    live_in_app: document.getElementById("mandi-api-live-app")?.checked !== false
+  };
+}
+
+function pickMandiField(obj, keys) {
+  for (const k of keys) {
+    if (obj[k] !== undefined && obj[k] !== null && String(obj[k]).trim() !== "") {
+      return obj[k];
+    }
+  }
+  return "";
+}
+
+function parseApiDateToIso(rawDate) {
+  if (!rawDate) return todayIsoDate();
+  const s = String(rawDate).trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  const dmY = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (dmY) {
+    return `${dmY[3]}-${dmY[2].padStart(2, "0")}-${dmY[1].padStart(2, "0")}`;
+  }
+  return todayIsoDate();
+}
+
+function matchCropIdByName(commodityName) {
+  const target = (commodityName || "").trim().toLowerCase();
+  if (!target) return null;
+  const exact = cropsCache.find(
+    (c) => c.name_en.toLowerCase() === target || c.name_hi.toLowerCase() === target
+  );
+  if (exact) return exact.id;
+  const partial = cropsCache.find(
+    (c) => target.includes(c.name_en.toLowerCase()) || c.name_en.toLowerCase().includes(target)
+  );
+  return partial ? partial.id : null;
+}
+
+async function fetchExternalMandiRecords() {
+  const cfg = readMandiApiForm();
+  let url = "";
+  const headers = {};
+
+  if (cfg.provider === "datagovin") {
+    if (!cfg.resource) throw new Error("Please enter a data.gov.in Resource ID.");
+    if (!cfg.api_key) throw new Error("Please enter your data.gov.in API Key.");
+    const params = new URLSearchParams({
+      "api-key": cfg.api_key,
+      format: "json",
+      limit: String(cfg.limit)
+    });
+    if (cfg.state) params.set("filters[state]", cfg.state);
+    if (cfg.commodity) params.set("filters[commodity]", cfg.commodity);
+    url = `https://api.data.gov.in/resource/${encodeURIComponent(cfg.resource)}?${params.toString()}`;
+  } else {
+    if (!isSafeHttpUrl(cfg.resource)) throw new Error("Please enter a valid Custom JSON Feed URL.");
+    url = cfg.resource;
+    if (cfg.api_key) headers.Authorization = `Bearer ${cfg.api_key}`;
+  }
+
+  const res = await fetch(url, { headers });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json?.message || json?.error || `HTTP ${res.status}`);
+
+  const rows = Array.isArray(json)
+    ? json
+    : Array.isArray(json.records)
+    ? json.records
+    : Array.isArray(json.data)
+    ? json.data
+    : [];
+
+  return rows.slice(0, cfg.limit).map((r) => {
+    const commodity = pickMandiField(r, ["commodity", "Commodity", "crop", "crop_name"]) || "Crop";
+    const modalRaw = pickMandiField(r, ["modal_price", "Modal_Price", "modal_x0020_price", "modal"]);
+    const minRaw = pickMandiField(r, ["min_price", "Min_Price", "min_x0020_price", "min"]);
+    const maxRaw = pickMandiField(r, ["max_price", "Max_Price", "max_x0020_price", "max"]);
+    const modal = Number(modalRaw || 0);
+    const minP = Number(minRaw !== "" ? minRaw : modal);
+    const maxP = Number(maxRaw !== "" ? maxRaw : modal);
+    const market = pickMandiField(r, ["market", "Market", "mandi_name", "mandi"]) || "Mandi";
+    const district = pickMandiField(r, ["district", "District"]) || "Unknown";
+    const state = pickMandiField(r, ["state", "State"]) || cfg.state || "India";
+    const variety = pickMandiField(r, ["variety", "Variety"]);
+    const arrivalDate = pickMandiField(r, ["arrival_date", "Arrival_Date", "price_date", "date"]);
+
+    return {
+      commodity: String(commodity).trim(),
+      crop_id: matchCropIdByName(commodity),
+      mandi_name: String(market).trim(),
+      district: String(district).trim(),
+      state: String(state).trim(),
+      variety: variety ? String(variety).trim() : null,
+      min_price: Number.isFinite(minP) ? minP : 0,
+      max_price: Number.isFinite(maxP) ? maxP : 0,
+      modal_price: Number.isFinite(modal) ? modal : 0,
+      price_diff: Number(r.price_diff || 0) || 0,
+      price_date: parseApiDateToIso(arrivalDate)
+    };
+  });
+}
+
+function renderMandiPreviewList(records) {
+  const listEl = document.getElementById("mandi-api-preview-list");
+  if (!listEl) return;
+  if (!records || records.length === 0) {
+    listEl.innerHTML = `<p class="muted">No matching mandi records returned.</p>`;
+    listEl.classList.remove("hidden");
+    return;
+  }
+
+  listEl.classList.remove("hidden");
+  listEl.innerHTML = records
+    .map(
+      (r) => `
+      <div class="card-compact" style="background:var(--surface);">
+        <div class="row-between" style="flex-wrap:wrap;">
+          <strong>${escapeHtml(r.commodity)} ${r.variety ? `(${escapeHtml(r.variety)})` : ""}</strong>
+          <span class="badge badge-accent num">Modal ₹${r.modal_price}</span>
+        </div>
+        <div class="muted" style="font-size:0.85rem;">
+          ${escapeHtml(r.mandi_name)} (${escapeHtml(r.district)}, ${escapeHtml(r.state)}) · Min ₹${r.min_price} – Max ₹${r.max_price} · ${escapeHtml(r.price_date)}
+          ${r.crop_id ? " · Matched Crop ✓" : " · Unmatched Crop (will save without crop photo)"}
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
+function populateNewsApiForm(cfg) {
+  document.getElementById("news-api-url").value = cfg.url || "";
+  document.getElementById("news-api-default-state").value = cfg.default_state || "";
+}
+
+function populateAppControlsForm(cfg) {
+  document.getElementById("support-phone").value = cfg.support_phone || "";
+  document.getElementById("support-whatsapp").value = cfg.support_whatsapp || "";
+  document.getElementById("flag-videos").checked = cfg.show_videos !== false;
+  document.getElementById("flag-products").checked = cfg.show_products !== false;
+  document.getElementById("flag-eligibility").checked = cfg.show_eligibility !== false;
+  document.getElementById("flag-whatsapp").checked = cfg.show_whatsapp_share !== false;
+  document.getElementById("flag-maintenance").checked = cfg.maintenance_mode === true;
+  document.getElementById("maintenance-msg-hi").value = cfg.maintenance_msg_hi || "";
+  document.getElementById("maintenance-msg-en").value = cfg.maintenance_msg_en || "";
+}
+
+async function runSystemDiagnostics() {
+  const outEl = document.getElementById("diagnostics-results");
+  if (!outEl || !db) return;
+  outEl.innerHTML = `<p class="muted">Running diagnostics...</p>`;
+
+  const tables = [
+    "profiles",
+    "crops",
+    "mandi_prices",
+    "schemes",
+    "scheme_links",
+    "videos",
+    "news",
+    "products",
+    "product_interest",
+    "app_settings"
+  ];
+
+  const tableChecks = await Promise.all(
+    tables.map(async (tbl) => {
+      const { count, error } = await db.from(tbl).select("*", { count: "exact", head: true });
+      return { tbl, ok: !error, count: count ?? 0, error: error?.message };
+    })
+  );
+
+  const rpcCheck = await db.rpc("get_product_interest_counts");
+  let weatherStatus = "";
+  try {
+    weatherStatus = await testWeatherProvider(readWeatherForm());
+  } catch (err) {
+    weatherStatus = `Failed: ${err.message}`;
+  }
+
+  outEl.innerHTML =
+    tableChecks
+      .map(
+        (c) => `
+      <div class="row-between card-compact" style="background:var(--surface);">
+        <strong>Table: <code>${escapeHtml(c.tbl)}</code></strong>
+        <span class="badge ${c.ok ? "badge-up" : "badge-down"}">${c.ok ? `OK (${c.count} rows)` : `Error: ${escapeHtml(c.error)}`}</span>
+      </div>
+    `
+      )
+      .join("") +
+    `
+      <div class="row-between card-compact" style="background:var(--surface);">
+        <strong>RPC: <code>get_product_interest_counts</code></strong>
+        <span class="badge ${!rpcCheck.error ? "badge-up" : "badge-down"}">${!rpcCheck.error ? "OK" : escapeHtml(rpcCheck.error.message)}</span>
+      </div>
+      <div class="row-between card-compact" style="background:var(--surface);">
+        <strong>Weather API</strong>
+        <span class="badge ${weatherStatus.includes("OK") ? "badge-up" : "badge-down"}">${escapeHtml(weatherStatus)}</span>
+      </div>
+    `;
+}
+
+async function toggleProfileAdmin(userId, nextAdminState) {
+  if (currentAdminUser && userId === currentAdminUser.id && !nextAdminState) {
+    alert("You cannot remove admin privileges from your own active account.");
+    return;
+  }
+  const { error } = await db
+    .from("profiles")
+    .update({ is_admin: nextAdminState })
+    .eq("id", userId);
+  if (error) {
+    alert(`Failed to update admin role: ${error.message}`);
+    return;
+  }
+  await loadAdminProfiles();
+}
+
+async function loadAdminProfiles() {
+  const listEl = document.getElementById("admin-profiles-list");
+  if (!listEl || !db) return;
+  listEl.innerHTML = `<p class="muted">Loading user profiles...</p>`;
+
+  const { data, error } = await db
+    .from("profiles")
+    .select("*")
+    .order("created_at", { ascending: false })
+    .limit(50);
+
+  if (error) {
+    listEl.innerHTML = `<p class="badge badge-down">Error loading profiles: ${escapeHtml(error.message)}</p>`;
+    return;
+  }
+
+  profilesCache = data || [];
+  if (profilesCache.length === 0) {
+    listEl.innerHTML = `<p class="muted">No user profiles registered yet.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = profilesCache
+    .map((p) => {
+      const loc = [p.district, p.state].filter(Boolean).join(", ") || "Location not set";
+      const crops = Array.isArray(p.primary_crops) && p.primary_crops.length > 0
+        ? p.primary_crops.join(", ")
+        : "No crops selected";
+      const isSelf = currentAdminUser?.id === p.id;
+      return `
+        <div class="card-compact row-between" style="background:var(--surface); flex-wrap:wrap;">
+          <div>
+            <div class="row" style="flex-wrap:wrap;">
+              <strong>${escapeHtml(p.full_name || p.phone || "Farmer")}</strong>
+              <span class="badge ${p.is_admin ? "badge-up" : "badge-info"}">${p.is_admin ? "Admin" : "Farmer"}</span>
+              ${isSelf ? `<span class="badge badge-accent">You</span>` : ""}
+            </div>
+            <div class="muted" style="font-size:0.85rem; margin-top:4px;">
+              ${escapeHtml(p.phone || p.id.slice(0, 8))} · ${escapeHtml(loc)} · Crops: ${escapeHtml(crops)}
+            </div>
+          </div>
+          ${
+            isSelf
+              ? ""
+              : `<button type="button" class="btn-outline" style="min-height:38px; padding:0 12px; font-size:0.85rem;" onclick="toggleProfileAdmin('${escapeAttr(p.id)}', ${p.is_admin ? "false" : "true"})">${p.is_admin ? "Revoke Admin" : "Make Admin"}</button>`
+          }
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function initApisAndSystemManager() {
+  const weatherForm = document.getElementById("weather-api-form");
+  const weatherTestBtn = document.getElementById("weather-test-btn");
+  const mandiApiForm = document.getElementById("mandi-api-form");
+  const mandiPreviewBtn = document.getElementById("mandi-api-preview-btn");
+  const mandiImportBtn = document.getElementById("mandi-api-import-btn");
+  const newsApiForm = document.getElementById("news-api-form");
+  const newsImportBtn = document.getElementById("news-api-import-btn");
+  const controlsForm = document.getElementById("app-controls-form");
+  const diagBtn = document.getElementById("run-diagnostics-btn");
+  const profilesRefreshBtn = document.getElementById("profiles-refresh-btn");
+
+  if (weatherForm) {
+    weatherForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("weather-api-msg");
+      clearBannerMsg(msgEl);
+      const cfg = readWeatherForm();
+      const btn = document.getElementById("weather-api-save-btn");
+      btn.disabled = true;
+      const { error } = await upsertAppSetting("weather_public", cfg, true);
+      btn.disabled = false;
+      if (error) {
+        setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+        return;
+      }
+      setBannerMsg(msgEl, "Weather API settings saved!");
+    });
+  }
+
+  if (weatherTestBtn) {
+    weatherTestBtn.addEventListener("click", async () => {
+      const msgEl = document.getElementById("weather-api-msg");
+      clearBannerMsg(msgEl);
+      weatherTestBtn.disabled = true;
+      try {
+        const result = await testWeatherProvider(readWeatherForm());
+        setBannerMsg(msgEl, result);
+      } catch (err) {
+        setBannerMsg(msgEl, `Weather test failed: ${err.message}`, true);
+      } finally {
+        weatherTestBtn.disabled = false;
+      }
+    });
+  }
+
+  if (mandiApiForm) {
+    mandiApiForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("mandi-api-msg");
+      clearBannerMsg(msgEl);
+      const cfg = readMandiApiForm();
+      if (cfg.provider === "custom_json" && cfg.resource && !isSafeHttpUrl(cfg.resource)) {
+        setBannerMsg(msgEl, "Custom JSON Feed URL must start with http:// or https://", true);
+        return;
+      }
+
+      const btn = document.getElementById("mandi-api-save-btn");
+      btn.disabled = true;
+
+      const allowLive = cfg.live_in_app && Boolean(cfg.resource) && (cfg.provider === "custom_json" || Boolean(cfg.api_key));
+      const publicPayload = allowLive
+        ? {
+            enabled: true,
+            provider: cfg.provider,
+            resource: cfg.resource,
+            api_key: cfg.api_key,
+            limit: cfg.limit,
+            state: cfg.state,
+            commodity: cfg.commodity
+          }
+        : { enabled: false };
+
+      const [privRes, pubRes] = await Promise.all([
+        upsertAppSetting("mandi_api_config", cfg, false),
+        upsertAppSetting("mandi_api_public", publicPayload, true)
+      ]);
+      btn.disabled = false;
+
+      if (privRes.error || pubRes.error) {
+        setBannerMsg(msgEl, `Save failed: ${(privRes.error || pubRes.error).message}`, true);
+        return;
+      }
+
+      setBannerMsg(
+        msgEl,
+        allowLive
+          ? "Mandi API saved! Farmer app (index.html) will now auto-fetch live Mandi Bhav."
+          : "Mandi API config saved (admin-only manual import mode)."
+      );
+    });
+  }
+
+  if (mandiPreviewBtn) {
+    mandiPreviewBtn.addEventListener("click", async () => {
+      const msgEl = document.getElementById("mandi-api-msg");
+      clearBannerMsg(msgEl);
+      mandiPreviewBtn.disabled = true;
+      try {
+        mandiPreviewRecords = await fetchExternalMandiRecords();
+        renderMandiPreviewList(mandiPreviewRecords);
+        setBannerMsg(msgEl, `Fetched ${mandiPreviewRecords.length} record(s). Review below or click Import.`);
+      } catch (err) {
+        setBannerMsg(msgEl, `Fetch failed: ${err.message}`, true);
+      } finally {
+        mandiPreviewBtn.disabled = false;
+      }
+    });
+  }
+
+  if (mandiImportBtn) {
+    mandiImportBtn.addEventListener("click", async () => {
+      const msgEl = document.getElementById("mandi-api-msg");
+      clearBannerMsg(msgEl);
+      mandiImportBtn.disabled = true;
+      try {
+        if (mandiPreviewRecords.length === 0) {
+          mandiPreviewRecords = await fetchExternalMandiRecords();
+          renderMandiPreviewList(mandiPreviewRecords);
+        }
+        if (mandiPreviewRecords.length === 0) {
+          setBannerMsg(msgEl, "No records to import.", true);
+          return;
+        }
+
+        const insertPayload = mandiPreviewRecords.map((r) => ({
+          crop_id: r.crop_id,
+          mandi_name: r.mandi_name,
+          district: r.district,
+          state: r.state,
+          variety: r.variety ? `${r.commodity} (${r.variety})` : r.commodity,
+          min_price: r.min_price,
+          max_price: r.max_price,
+          modal_price: r.modal_price,
+          price_diff: r.price_diff,
+          price_date: r.price_date
+        }));
+
+        const { error } = await db.from("mandi_prices").insert(insertPayload);
+        if (error) throw new Error(error.message);
+
+        setBannerMsg(msgEl, `Imported ${insertPayload.length} mandi rate(s) into Supabase!`);
+        await loadMandiPrices();
+      } catch (err) {
+        setBannerMsg(msgEl, `Import failed: ${err.message}`, true);
+      } finally {
+        mandiImportBtn.disabled = false;
+      }
+    });
+  }
+
+  if (newsApiForm) {
+    newsApiForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("news-api-msg");
+      clearBannerMsg(msgEl);
+      const url = document.getElementById("news-api-url").value.trim();
+      if (url && !isSafeHttpUrl(url)) {
+        setBannerMsg(msgEl, "News Feed URL must start with http:// or https://", true);
+        return;
+      }
+      const btn = document.getElementById("news-api-save-btn");
+      btn.disabled = true;
+      const { error } = await upsertAppSetting(
+        "news_api_config",
+        {
+          url,
+          default_state: document.getElementById("news-api-default-state").value.trim()
+        },
+        false
+      );
+      btn.disabled = false;
+      if (error) {
+        setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+        return;
+      }
+      setBannerMsg(msgEl, "News feed config saved!");
+    });
+  }
+
+  if (newsImportBtn) {
+    newsImportBtn.addEventListener("click", async () => {
+      const msgEl = document.getElementById("news-api-msg");
+      clearBannerMsg(msgEl);
+      const feedUrl = document.getElementById("news-api-url").value.trim();
+      const defaultState = document.getElementById("news-api-default-state").value.trim() || null;
+      if (!isSafeHttpUrl(feedUrl)) {
+        setBannerMsg(msgEl, "Please enter a valid http:// or https:// News Feed URL.", true);
+        return;
+      }
+
+      newsImportBtn.disabled = true;
+      try {
+        const res = await fetch(feedUrl);
+        const json = await res.json();
+        if (!res.ok) throw new Error(json?.message || `HTTP ${res.status}`);
+
+        const rawItems = Array.isArray(json)
+          ? json
+          : Array.isArray(json.items)
+          ? json.items
+          : Array.isArray(json.articles)
+          ? json.articles
+          : [];
+
+        const rows = rawItems.slice(0, 5).map((item) => {
+          const title = String(item.title || "Agri Update").trim();
+          const desc = String(item.description || item.summary || "")
+            .replace(/<[^>]*>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 260);
+          const link = item.link || item.url || "";
+          const img = item.thumbnail || item.enclosure?.link || item.urlToImage || "";
+          return {
+            title_hi: title,
+            title_en: title,
+            summary_hi: desc || null,
+            summary_en: desc || null,
+            source_url: isSafeHttpUrl(link) ? link : null,
+            image_url: isSafeHttpUrl(img) ? img : null,
+            state: defaultState,
+            is_alert: false,
+            is_published: true
+          };
+        });
+
+        if (rows.length === 0) throw new Error("No articles found in feed response.");
+        const { error } = await db.from("news").insert(rows);
+        if (error) throw new Error(error.message);
+        setBannerMsg(msgEl, `Imported ${rows.length} news article(s)!`);
+        await loadNews();
+      } catch (err) {
+        setBannerMsg(msgEl, `Import failed: ${err.message}`, true);
+      } finally {
+        newsImportBtn.disabled = false;
+      }
+    });
+  }
+
+  if (controlsForm) {
+    controlsForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const msgEl = document.getElementById("app-controls-msg");
+      clearBannerMsg(msgEl);
+      const payload = {
+        support_phone: document.getElementById("support-phone").value.trim(),
+        support_whatsapp: document.getElementById("support-whatsapp").value.trim(),
+        show_videos: document.getElementById("flag-videos").checked,
+        show_products: document.getElementById("flag-products").checked,
+        show_eligibility: document.getElementById("flag-eligibility").checked,
+        show_whatsapp_share: document.getElementById("flag-whatsapp").checked,
+        maintenance_mode: document.getElementById("flag-maintenance").checked,
+        maintenance_msg_hi: document.getElementById("maintenance-msg-hi").value.trim(),
+        maintenance_msg_en: document.getElementById("maintenance-msg-en").value.trim()
+      };
+      const btn = document.getElementById("app-controls-save-btn");
+      btn.disabled = true;
+      const { error } = await upsertAppSetting("app_controls", payload, true);
+      btn.disabled = false;
+      if (error) {
+        setBannerMsg(msgEl, `Save failed: ${error.message}`, true);
+        return;
+      }
+      setBannerMsg(msgEl, "App controls & feature flags saved!");
+    });
+  }
+
+  if (diagBtn) diagBtn.addEventListener("click", runSystemDiagnostics);
+  if (profilesRefreshBtn) profilesRefreshBtn.addEventListener("click", loadAdminProfiles);
+}
+
+// --------------------------------------------------------------------------
+// Startup
+// --------------------------------------------------------------------------
+
+async function loadAllAdminData() {
+  if (!db) return;
+  await loadCrops();
+  await Promise.all([
+    loadMandiPrices(),
+    loadSchemes(),
+    loadVideos(),
+    loadNews(),
+    loadProducts(),
+    loadAllAppSettings(),
+    loadAdminProfiles()
+  ]);
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  initAdminAuthAndTabs();
+  initCropsManager();
+  initMandiManager();
+  initSchemesManager();
+  initPortalLinksManager();
+  initVideosAndNewsManager();
+  initProductsManager();
+  initChatbotManager();
+  initApisAndSystemManager();
+  checkExistingSession();
+  console.log("KisanG Admin Portal (All Modules Ready).");
+});
