@@ -1,0 +1,33 @@
+{
+  "id": "./index.html",
+  "name": "KisanG — किसान जी",
+  "short_name": "KisanG",
+  "description": "Hindi & English farming app for mandi bhav, government schemes, weather, agri videos, and KisanG AI Mitra.",
+  "lang": "hi",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F5EE",
+  "theme_color": "#19723F",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
